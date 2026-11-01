@@ -8764,6 +8764,7 @@ dependencies = [
  "glob",
  "log",
  "pkg-config",
+ "serde_json",
  "webrtc-sys-build",
 ]
 
