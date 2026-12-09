@@ -1,0 +1,202 @@
+diff --git a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.cc b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.cc
+index cf2053b..63839b6 100644
+--- a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.cc
++++ b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.cc
+@@ -22,6 +22,7 @@
+ #include "api/frame_transformer_interface.h"
+ #include "api/scoped_refptr.h"
+ #include "api/sequence_checker.h"
++#include "api/task_queue/task_queue_base.h"
+ #include "api/task_queue/task_queue_factory.h"
+ #include "api/transport/rtp/dependency_descriptor.h"
+ #include "api/units/time_delta.h"
+@@ -215,7 +216,6 @@ void RTPSenderVideoFrameTransformerDelegate::OnTransformedFrame(
+   scoped_refptr<RTPSenderVideoFrameTransformerDelegate> delegate(this);
+   transformation_queue_->PostTask(
+       [delegate = std::move(delegate), frame = std::move(frame)]() mutable {
+-        RTC_DCHECK_RUN_ON(delegate->transformation_queue_.get());
+         delegate->SendVideo(std::move(frame));
+       });
+ }
+@@ -227,10 +227,10 @@ void RTPSenderVideoFrameTransformerDelegate::StartShortCircuiting() {
+ 
+ void RTPSenderVideoFrameTransformerDelegate::SendVideo(
+     std::unique_ptr<TransformableFrameInterface> transformed_frame) const {
+-  RTC_DCHECK_RUN_ON(transformation_queue_.get());
+   MutexLock lock(&sender_lock_);
+   if (!sender_)
+     return;
++  RTC_DCHECK_RUN_ON(transformation_queue_.get());
+   if (transformed_frame->GetDirection() ==
+       TransformableFrameInterface::Direction::kSender) {
+     auto* transformed_video_frame =
+@@ -280,10 +280,15 @@ void RTPSenderVideoFrameTransformerDelegate::SetVideoLayersAllocationUnderLock(
+ void RTPSenderVideoFrameTransformerDelegate::Reset() {
+   frame_transformer_->UnregisterTransformedFrameSinkCallback(ssrc_);
+   frame_transformer_ = nullptr;
++  std::unique_ptr<TaskQueueBase, TaskQueueDeleter> transformation_queue;
+   {
+     MutexLock lock(&sender_lock_);
+     sender_ = nullptr;
++    transformation_queue = std::move(transformation_queue_);
+   }
++  // Destroy the queue on the caller's thread so the delegate's final Release()
++  // cannot run TaskQueueBase::Delete() from inside transformation_queue_.
++  RTC_DCHECK(!transformation_queue || !transformation_queue->IsCurrent());
+ }
+ 
+ std::unique_ptr<TransformableVideoFrameInterface> CloneSenderVideoFrame(
+diff --git a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.h b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.h
+index ad799a0..406236a 100644
+--- a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.h
++++ b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate.h
+@@ -91,8 +91,7 @@ class RTPSenderVideoFrameTransformerDelegate : public TransformedFrameCallback {
+   void StartShortCircuiting() override;
+ 
+   // Delegates the call to RTPSendVideo::SendVideo on the `encoder_queue_`.
+-  void SendVideo(std::unique_ptr<TransformableFrameInterface> frame) const
+-      RTC_RUN_ON(transformation_queue_);
++  void SendVideo(std::unique_ptr<TransformableFrameInterface> frame) const;
+ 
+   // Delegates the call to RTPSendVideo::SetVideoStructureAfterTransformation
+   // under `sender_lock_`.
+@@ -122,7 +121,8 @@ class RTPSenderVideoFrameTransformerDelegate : public TransformedFrameCallback {
+   const std::string rid_;
+   // Used when the encoded frames arrives without a current task queue. This can
+   // happen if a hardware encoder was used.
+-  std::unique_ptr<TaskQueueBase, TaskQueueDeleter> transformation_queue_;
++  std::unique_ptr<TaskQueueBase, TaskQueueDeleter> transformation_queue_
++      RTC_GUARDED_BY(sender_lock_);
+   bool short_circuit_ RTC_GUARDED_BY(sender_lock_) = false;
+ };
+ 
+diff --git a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate_unittest.cc b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate_unittest.cc
+index 332b53b..2c16ead 100644
+--- a/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate_unittest.cc
++++ b/modules/rtp_rtcp/source/rtp_sender_video_frame_transformer_delegate_unittest.cc
+@@ -20,6 +20,8 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "api/environment/environment.h"
++#include "api/environment/environment_factory.h"
+ #include "api/frame_transformer_interface.h"
+ #include "api/make_ref_counted.h"
+ #include "api/scoped_refptr.h"
+@@ -36,6 +38,7 @@
+ #include "modules/rtp_rtcp/source/rtp_video_header.h"
+ #include "modules/video_coding/codecs/vp8/include/vp8_globals.h"
+ #include "rtc_base/event.h"
++#include "rtc_base/thread.h"
+ #include "test/gmock.h"
+ #include "test/gtest.h"
+ #include "test/time_controller/simulated_time_controller.h"
+@@ -136,6 +139,108 @@ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
+   delegate->Reset();
+ }
+ 
++TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
++       ResetReleasesQueuedFramesBeforeReturning) {
++  struct TrackedFrame : MockTransformableVideoFrame {
++    explicit TrackedFrame(bool& released) : released(released) {}
++    ~TrackedFrame() override { released = true; }
++    bool& released;
++  };
++  bool queued_released = false;
++  bool late_released = false;
++  auto delegate = make_ref_counted<RTPSenderVideoFrameTransformerDelegate>(
++      &test_sender_, frame_transformer_, /*ssrc=*/1111, /*rid=*/"rid",
++      time_controller_.CreateTaskQueueFactory().get());
++  scoped_refptr<TransformedFrameCallback> callback;
++  EXPECT_CALL(*frame_transformer_, RegisterTransformedFrameSinkCallback)
++      .WillOnce(SaveArg<0>(&callback));
++  EXPECT_CALL(*frame_transformer_, UnregisterTransformedFrameSinkCallback(1111));
++  EXPECT_CALL(test_sender_, SendVideo).Times(0);
++  delegate->Init();
++  ASSERT_TRUE(callback);
++
++  callback->OnTransformedFrame(std::make_unique<TrackedFrame>(queued_released));
++  EXPECT_FALSE(queued_released);
++  delegate->Reset();
++  EXPECT_TRUE(queued_released);
++  callback->OnTransformedFrame(std::make_unique<TrackedFrame>(late_released));
++  EXPECT_TRUE(late_released);
++
++  // Keep the sender and callback references alive through simulated cleanup.
++  time_controller_.AdvanceTime(TimeDelta::Zero());
++}
++
++TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
++       ResetJoinsActiveTaskQueueBeforeReturning) {
++  struct BlockingFrame : NiceMock<MockTransformableVideoFrame> {
++    BlockingFrame(Event& dtor_entered, Event& allow_dtor, bool& dtor_unblocked)
++        : dtor_entered(dtor_entered),
++          allow_dtor(allow_dtor),
++          dtor_unblocked(dtor_unblocked) {}
++    ~BlockingFrame() override {
++      dtor_entered.Set();
++      dtor_unblocked = allow_dtor.Wait(TimeDelta::Seconds(5));
++    }
++    Event& dtor_entered;
++    Event& allow_dtor;
++    bool& dtor_unblocked;
++  };
++
++  Environment env = CreateEnvironment();
++  Event dtor_entered;
++  Event allow_dtor;
++  Event unregister_called;
++  Event reset_done;
++  bool dtor_unblocked = false;
++  bool unregister_seen = false;
++  bool reset_returned_early = false;
++
++  auto delegate = make_ref_counted<RTPSenderVideoFrameTransformerDelegate>(
++      &test_sender_, frame_transformer_, /*ssrc=*/1111, /*rid=*/"rid",
++      &env.task_queue_factory());
++  scoped_refptr<TransformedFrameCallback> callback;
++  EXPECT_CALL(*frame_transformer_, RegisterTransformedFrameSinkCallback)
++      .WillOnce(SaveArg<0>(&callback));
++  EXPECT_CALL(*frame_transformer_, UnregisterTransformedFrameSinkCallback(1111))
++      .WillOnce(WithoutArgs([&] { unregister_called.Set(); }));
++  delegate->Init();
++  ASSERT_TRUE(callback);
++
++  auto frame = std::make_unique<BlockingFrame>(dtor_entered, allow_dtor,
++                                               dtor_unblocked);
++  ON_CALL(*frame, GetDirection)
++      .WillByDefault(Return(TransformableFrameInterface::Direction::kReceiver));
++  VideoFrameMetadata metadata;
++  metadata.SetCodec(kVideoCodecVP8);
++  metadata.SetRTPVideoHeaderCodecSpecifics(RTPVideoHeaderVP8());
++  ON_CALL(*frame, Metadata).WillByDefault(Return(metadata));
++
++  EXPECT_CALL(test_sender_, SendVideo).WillOnce(Return(true));
++  callback->OnTransformedFrame(std::move(frame));
++  ASSERT_TRUE(dtor_entered.Wait(TimeDelta::Seconds(5)));
++
++  // Drop the transformer reference so only the caller and the active task
++  // queue lambda hold references to `delegate`.
++  callback = nullptr;
++
++  auto unblock_thread = Thread::Create();
++  ASSERT_TRUE(unblock_thread->Start());
++  unblock_thread->PostTask([&] {
++    unregister_seen = unregister_called.Wait(TimeDelta::Seconds(5));
++    reset_returned_early = reset_done.Wait(TimeDelta::Millis(50));
++    allow_dtor.Set();
++  });
++
++  delegate->Reset();
++  delegate = nullptr;
++  reset_done.Set();
++  unblock_thread->Stop();
++
++  EXPECT_TRUE(unregister_seen);
++  EXPECT_FALSE(reset_returned_early);
++  EXPECT_TRUE(dtor_unblocked);
++}
++
+ TEST_F(RtpSenderVideoFrameTransformerDelegateTest,
+        TransformFrameCallsTransform) {
+   auto delegate = make_ref_counted<RTPSenderVideoFrameTransformerDelegate>(
