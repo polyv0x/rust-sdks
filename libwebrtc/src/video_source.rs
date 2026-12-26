@@ -93,6 +93,19 @@ pub mod native {
             Self { handle: vs_imp::NativeVideoSource::new_encoded(resolution) }
         }
 
+        /// Creates a source for pre-encoded access units with an explicit
+        /// `is_screencast` hint (forwarded to libwebrtc's
+        /// `VideoTrackSourceInterface::is_screencast()`), without injecting a
+        /// raw black-frame keepalive.
+        pub fn new_encoded_with_options(resolution: VideoResolution, is_screencast: bool) -> Self {
+            Self {
+                handle: vs_imp::NativeVideoSource::new_encoded_with_options(
+                    resolution,
+                    is_screencast,
+                ),
+            }
+        }
+
         pub fn capture_frame<T: AsRef<dyn VideoBuffer>>(&self, frame: &VideoFrame<T>) -> bool {
             self.handle.capture_frame(frame)
         }

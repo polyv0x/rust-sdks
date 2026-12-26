@@ -108,7 +108,18 @@ impl NativeVideoSource {
     /// encoder on a sender meant for the pass-through encoder and corrupt
     /// the encoded stream.
     pub fn new_encoded(resolution: VideoResolution) -> NativeVideoSource {
-        Self::new_inner(resolution, false, false)
+        Self::new_encoded_with_options(resolution, false)
+    }
+
+    /// Creates a source for pre-encoded access units with an explicit
+    /// `is_screencast` hint (forwarded to libwebrtc's
+    /// `VideoTrackSourceInterface::is_screencast()`), without injecting a raw
+    /// black-frame keepalive.
+    pub fn new_encoded_with_options(
+        resolution: VideoResolution,
+        is_screencast: bool,
+    ) -> NativeVideoSource {
+        Self::new_inner(resolution, is_screencast, false)
     }
 
     fn new_inner(

@@ -38,6 +38,7 @@ class Output final : public EncodedImageCallback {
     timestamp = image.RtpTimestamp();
     presentation_timestamp = image.PresentationTimestamp();
     codec_type = codec->codecType;
+    content_type = image.content_type_;
     return Result(Result::OK);
   }
   void OnFrameDropped(uint32_t, int, bool) override { ++drops; }
@@ -46,6 +47,7 @@ class Output final : public EncodedImageCallback {
   uint32_t timestamp = 0;
   std::optional<Timestamp> presentation_timestamp;
   VideoCodecType codec_type = kVideoCodecGeneric;
+  VideoContentType content_type = VideoContentType::UNSPECIFIED;
   std::vector<uint8_t> bytes;
 };
 
@@ -119,7 +121,8 @@ SdpVideoFormat H264Format() {
 
 // Configures a single-layer stream, including a rate update before any frame.
 void Initialize(VideoEncoder& encoder, VideoCodecType codec_type,
-                Output& output) {
+                Output& output,
+                VideoCodecMode mode = VideoCodecMode::kScreensharing) {
   VideoCodec codec;
   codec.codecType = codec_type;
   codec.width = 128;
@@ -128,7 +131,7 @@ void Initialize(VideoEncoder& encoder, VideoCodecType codec_type,
   codec.startBitrate = 1000;
   codec.maxBitrate = 2000;
   codec.minBitrate = 100;
-  codec.mode = VideoCodecMode::kScreensharing;
+  codec.mode = mode;
   codec.numberOfSimulcastStreams = 0;
   if (codec_type == kVideoCodecH264) {
     *codec.H264() = VideoEncoder::GetDefaultH264Settings();
@@ -166,6 +169,8 @@ void FactoryFirstFrame(bool av1) {
   Require(encoder != nullptr, "production factory did not create encoder");
   Require(encoder->GetEncoderInfo().supports_native_handle,
           "initial encoder info would map away encoded input");
+  Require(encoder->GetEncoderInfo().has_trusted_rate_controller,
+          "pending source must disable FrameDropper before activation");
   Output output;
   Initialize(*encoder, av1 ? kVideoCodecAV1 : kVideoCodecH264, output);
   auto request = std::make_shared<std::atomic<bool>>(false);
@@ -187,8 +192,12 @@ void FactoryFirstFrame(bool av1) {
           "passthrough changed the first frame's presentation timestamp");
   Require(output.codec_type == (av1 ? kVideoCodecAV1 : kVideoCodecH264),
           "passthrough codec mismatch");
+  Require(output.content_type == VideoContentType::SCREENSHARE,
+          "screenshare mode must mark encoded image as SCREENSHARE");
   Require(encoder->GetEncoderInfo().implementation_name ==
               "LiveKit pre-encoded passthrough", "pixel encoder was selected");
+  Require(encoder->GetEncoderInfo().has_trusted_rate_controller,
+          "passthrough encoder must advertise trusted rate controller");
   const auto target = rates->Take();
   Require(target.has_request && target.target_bitrate_bps == 1000000 &&
               target.framerate_fps == 30, "initial bitrate feedback was lost");
@@ -198,6 +207,15 @@ void FactoryFirstFrame(bool av1) {
                          livekit::EncodedFrameType::kDelta, bytes, request);
     Require(encoder->Encode(delta, &key) == 0 && request->load(),
             "keyframe request did not reach the source");
+
+    // Reinitializing in realtime video mode must emit UNSPECIFIED content_type.
+    Output realtime_output;
+    Initialize(*encoder, kVideoCodecH264, realtime_output,
+               VideoCodecMode::kRealtimeVideo);
+    Require(encoder->Encode(frame, &key) == 0 && realtime_output.count == 1,
+            "realtime mode first encoded frame failed");
+    Require(realtime_output.content_type == VideoContentType::UNSPECIFIED,
+            "realtime video mode must mark encoded image as UNSPECIFIED");
   }
   Require(encoder->Release() == 0 && encoder->Release() == 0,
           "release was not idempotent");

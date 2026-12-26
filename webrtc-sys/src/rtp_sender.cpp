@@ -124,6 +124,16 @@ class FixedVideoEncoderSelector final
 
  private:
   std::optional<webrtc::SdpVideoFormat> SelectEncoder() {
+    if (backend_ == VideoEncoderBackend::PreEncoded) {
+      // VideoEncoderFactory::Create wraps every non-PreEncoded format in
+      // SourceAwareVideoEncoder, which activates PassthroughVideoEncoder
+      // in-place on the first pre-encoded frame. Skipping the proactive
+      // selector switch avoids a redundant RecreateWebRtcStream (which tears
+      // down the stream, drops max allocated bitrate to 0 and back, and
+      // forces an extra keyframe). OnEncoderBroken() stays intact as the
+      // recovery path if in-place activation or encoding ever fails.
+      return std::nullopt;
+    }
     if (requested_ || !current_encoder_) {
       return std::nullopt;
     }

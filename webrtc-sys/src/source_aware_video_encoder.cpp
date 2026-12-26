@@ -157,9 +157,15 @@ webrtc::VideoEncoder::EncoderInfo SourceAwareVideoEncoder::GetEncoderInfo() cons
     info = active_encoder_->GetEncoderInfo();
   } else {
     // No pixel encoder may impose CPU mapping or resolution adaptation on an
-    // encoded source while the asynchronous backend selector is still pending.
+    // encoded source while the first frame has not yet selected the backend.
+    // Advertise a trusted rate controller before activation so libwebrtc's
+    // FrameDropper cannot drop early pre-encoded frames (especially frame #2
+    // right after an initial IDR keyframe, before VideoStreamEncoder refreshes
+    // EncoderInfo on the next EncodeVideoFrame). Raw pixel encoders publish
+    // their real EncoderInfo once activated on frame #1.
     info.implementation_name = "LiveKit pending source";
     info.scaling_settings = ScalingSettings::kOff;
+    info.has_trusted_rate_controller = true;
     info.supports_simulcast = true;
   }
   info.supports_native_handle = true;

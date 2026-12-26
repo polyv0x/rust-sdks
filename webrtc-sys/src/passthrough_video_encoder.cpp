@@ -26,9 +26,11 @@
 
 #include "absl/container/inlined_vector.h"
 #include "api/video/encoded_image.h"
+#include "api/video/video_content_type.h"
 #include "api/video/video_frame.h"
 #include "api/video/video_codec_constants.h"
 #include "api/video_codecs/scalability_mode.h"
+#include "api/video_codecs/video_codec.h"
 #include "api/video_codecs/video_encoder.h"
 #include "av1_bitstream.h"
 #include "common_video/h264/h264_common.h"
@@ -310,7 +312,10 @@ class PassthroughVideoEncoder final : public VideoEncoder {
     encoded_image.ntp_time_ms_ = frame.ntp_time_ms();
     encoded_image.capture_time_ms_ = frame.render_time_ms();
     encoded_image.rotation_ = frame.rotation();
-    encoded_image.content_type_ = webrtc::VideoContentType::UNSPECIFIED;
+    encoded_image.content_type_ =
+        (codec_.mode == webrtc::VideoCodecMode::kScreensharing)
+            ? webrtc::VideoContentType::SCREENSHARE
+            : webrtc::VideoContentType::UNSPECIFIED;
     encoded_image.timing_.flags = webrtc::VideoSendTiming::kInvalid;
     encoded_image._frameType = FrameTypeFromBuffer(encoded_buffer->frame_type());
     encoded_image.SetColorSpace(frame.color_space());

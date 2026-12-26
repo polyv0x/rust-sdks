@@ -101,6 +101,47 @@ class EnableFlexFecFieldTrials final : public webrtc::FieldTrialsView {
   }
 };
 
+// Configures GoogCC, BitrateProber, and screenshare ALR probing for fast,
+// overshoot-safe bandwidth ramp-up on high-bitrate screen shares.
+// All trial names, parameter keys, and unit suffixes are verified against the
+// pinned libwebrtc headers and static library:
+// - WebRTC-ProbingScreenshareBwe (alr_experiment.h: "%f,%ld,%d,%d,%d,%d"):
+//   keeps pacing_factor=2.5 and max_paced_queue_time=500ms while enabling
+//   screenshare ALR probing (only one of ProbingScreenshareBwe /
+//   StrictPacingAndProbing may be active).
+// - WebRTC-VideoRateControl (rate_control_settings.h): enables periodic ALR
+//   probing for realtime video streams as well.
+// - WebRTC-Bwe-ProbingConfiguration (probe_controller.h): bounds allocation
+//   probes to 0.6x / 1.0x of max allocated bitrate with 1.5x exponential steps,
+//   2s / 1.5x ALR probing, and stops probing once BWE exceeds 95% of max.
+// - WebRTC-Bwe-ProbingBehavior (bitrate_prober.h + field_trial_units):
+//   DataSize requires the "bytes" unit suffix (not "B"); max_probe_delay uses
+//   TimeDelta ("ms").
+class BweProbingFieldTrials final : public webrtc::FieldTrialsView {
+ public:
+  std::string Lookup(absl::string_view key) const override {
+    if (key == "WebRTC-ProbingScreenshareBwe") {
+      return "2.5,500,80,40,-60,3";
+    }
+    if (key == "WebRTC-VideoRateControl") {
+      return "alr_probing:true";
+    }
+    if (key == "WebRTC-Bwe-ProbingConfiguration") {
+      return "alloc_p1:0.6,alloc_p2:1.0,step_size:1.5,"
+             "further_probe_threshold:0.7,alr_interval:2s,alr_scale:1.5,"
+             "skip_if_est_larger_than_fraction_of_max:0.95";
+    }
+    if (key == "WebRTC-Bwe-ProbingBehavior") {
+      return "min_packet_size:64bytes,max_probe_delay:500ms";
+    }
+    return "";
+  }
+
+  std::unique_ptr<webrtc::FieldTrialsView> CreateCopy() const override {
+    return std::make_unique<BweProbingFieldTrials>();
+  }
+};
+
 // An Environment accepts a single FieldTrialsView, so to enable several
 // independent trial groups we combine their views into one. Lookup delegates
 // to each sub-view and returns the first non-empty result.
@@ -141,6 +182,8 @@ webrtc::Environment CreateEnvironment(bool zero_playout_delay,
   // Always advertise and accept FlexFEC repair streams. How much protection a
   // sender generates is set per track through RtpParameters::fec_protection.
   views.push_back(std::make_unique<EnableFlexFecFieldTrials>());
+  // Configure BWE probing and screenshare ALR pacing/probing parameters.
+  views.push_back(std::make_unique<BweProbingFieldTrials>());
   if (zero_playout_delay) {
     views.push_back(std::make_unique<ZeroPlayoutDelayFieldTrials>());
   }
