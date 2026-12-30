@@ -116,7 +116,7 @@ std::vector<webrtc::SdpVideoFormat> VideoDecoderFactory::GetSupportedFormats()
        webrtc::SupportedVP9DecoderCodecs())
     formats.push_back(format);
   bool external_h264 = false;
-#if defined(WEBRTC_LINUX)
+#if defined(WEBRTC_LINUX) || defined(WEBRTC_WIN)
   external_h264 = CreateExternalVideoDecoder(webrtc::kH264CodecName) != nullptr;
 #endif
   if (internal_h264_decoder_works_ || external_h264) {
@@ -151,7 +151,7 @@ VideoDecoderFactory::CodecSupport VideoDecoderFactory::QueryCodecSupport(
 std::unique_ptr<webrtc::VideoDecoder> VideoDecoderFactory::Create(
     const webrtc::Environment& env, const webrtc::SdpVideoFormat& format) {
   auto builtin = CreateBuiltin(env, format);
-#if defined(WEBRTC_LINUX)
+#if defined(WEBRTC_LINUX) || defined(WEBRTC_WIN)
   if (auto external = CreateExternalVideoDecoder(format.name)) {
     if (builtin) return webrtc::CreateVideoDecoderSoftwareFallbackWrapper(env, std::move(builtin), std::move(external));
     return external;
